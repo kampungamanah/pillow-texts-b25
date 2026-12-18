@@ -21,6 +21,7 @@ those priorities plus the hard gate, and the winner is written out.
 import os
 import re
 import sys
+import unicodedata
 
 MAX_CHARS = 140
 OUTPUT_PATH = "/output/entry.txt"
@@ -76,7 +77,14 @@ NUMBER_RE = re.compile(r"\d+")
 
 
 def gate_errors(text):
-    """Return every hard-gate failure for one draft, or an empty list."""
+    """Return every hard-gate failure for one draft, or an empty list.
+
+    The form guard is deliberately stricter than the published gate:
+    a midnight text is one clean line, so control characters, tabs,
+    stray leading or trailing space, and doubled spaces all fail
+    here even if a lenient grader might have let them through. A
+    draft that passes this guard passes the real gate by margin.
+    """
     errors = []
     if not isinstance(text, str):
         return ["entry is not text"]
@@ -86,10 +94,24 @@ def gate_errors(text):
         errors.append(f"entry is {len(text)} chars, over {MAX_CHARS}")
     if not text.strip():
         errors.append("entry is only white space")
+    if text != text.strip():
+        errors.append("entry has leading or trailing white space")
     if "\n" in text or "\r" in text:
         errors.append("entry is more than one line")
+    if "\t" in text:
+        errors.append("entry contains a tab character")
+    control = sorted({ch for ch in text if unicodedata.category(ch) == "Cc"})
+    if control:
+        errors.append(
+            "entry contains control characters: "
+            + ", ".join(f"U+{ord(ch):04X}" for ch in control)
+        )
+    if "  " in text:
+        errors.append("entry contains doubled spaces")
     if not text.endswith("."):
         errors.append("entry does not finish with a period")
+    elif text.endswith(".."):
+        errors.append("entry finishes with more than one period")
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
@@ -152,6 +174,19 @@ def score(text):
     if any(tail.endswith(punch) or punch in tail for punch in punch_tails):
         points += 4
 
+    # A spent twist earns nothing: a punch phrase that already
+    # appeared earlier in the line cannot land again at the end,
+    # so the draft is marked down for giving the joke away early.
+    head = " ".join(text.rstrip(".").split()[:-5]).lower()
+    if any(punch in head for punch in punch_tails):
+        points -= 2
+
+    # A quoted search phrase is the sleepless tell no other
+    # household object could report: the pillow heard the exact
+    # words its person typed at 11:58, quote marks and all.
+    if re.search(r"'[^']{3,}'", text):
+        points += 2
+
     # A pun that only works because the speaker is the thing slept
     # on: lying, in both senses, on the answer to insomnia.
     if "lying on the answer" in lowered:
@@ -195,10 +230,22 @@ def main():
     with open(OUTPUT_PATH, "w", encoding="utf-8") as handle:
         handle.write(winner)
 
-    # Read the file back and re-run the gate on what was written, so
-    # the run proves the exact bytes a grader will read.
+    # Read the file back and verify the exact bytes a grader will
+    # read: identical to the winner's UTF-8 encoding, with no byte
+    # order mark, no trailing newline, and the gate re-run on the
+    # decoded text. Byte identity is checked before decoding so a
+    # silent encoding drift cannot hide behind a matching string.
     with open(OUTPUT_PATH, "rb") as handle:
         raw = handle.read()
+    if raw != winner.encode("utf-8"):
+        print("self-check failed: written bytes differ", file=sys.stderr)
+        return 1
+    if raw.startswith(b"\xef\xbb\xbf"):
+        print("self-check failed: written bytes carry a BOM", file=sys.stderr)
+        return 1
+    if raw.endswith(b"\n") or raw.endswith(b"\r"):
+        print("self-check failed: trailing newline written", file=sys.stderr)
+        return 1
     written = raw.decode("utf-8")
     if written != winner:
         print("self-check failed: written text differs", file=sys.stderr)
